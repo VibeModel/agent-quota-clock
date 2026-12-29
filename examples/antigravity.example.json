@@ -1,0 +1,8 @@
+{
+  "enabled": false,
+  "pollIntervalSec": 60,
+  "groups": {
+    "gemini": {"enabled": true, "heartbeat": {"maxPerDay": 6}},
+    "claude-gpt": {"enabled": true, "heartbeat": {"maxPerDay": 6}}
+  }
+}

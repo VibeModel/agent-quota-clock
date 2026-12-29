@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>订阅额度时钟 · Codex + Antigravity</title>
+<link rel="icon" type="image/svg+xml" href="icon.svg?v=1">
+<meta name="theme-color" content="#0a0f1d">
+<link rel="stylesheet" href="style.css?v=11">
+</head>
+<body>
+<dialog id="pairBox" aria-labelledby="pairTitle">
+  <form id="pairForm">
+    <h2 id="pairTitle">连接本机额度时钟</h2>
+    <p>请输入启动窗口中的 8 位配对码。有效期为 5 分钟，按启动窗口中的回车键可获取新码。</p>
+    <input id="pairCode" aria-label="配对码" required type="password" inputmode="numeric" maxlength="8" pattern="[0-9]{8}" autocomplete="off">
+    <button type="submit" class="primary">连接</button>
+    <p id="pairError" role="alert"></p>
+  </form>
+</dialog>
+<main class="shell">
+  <header class="top">
+    <div class="brand"><div class="brand-icon" aria-hidden="true">◷</div><span>订阅额度时钟</span><small>Codex · Antigravity</small></div>
+    <div class="top-actions">
+      <div class="status-chip" id="connChip"><i></i><span id="connText">连接中…</span></div>
+      <button type="button" id="logout">断开连接</button>
+      <button class="primary btn-sync" id="syncBtn" type="button">立即同步</button>
+    </div>
+  </header>
+
+  <div class="alert-banner" id="hbAlert" role="alert" hidden>
+    <div class="alert-text">
+      <strong id="hbAlertTitle"></strong>
+      <span id="hbAlertDetail"></span>
+    </div>
+    <button class="primary" id="hbRecover" type="button" hidden>解除熔断</button>
+  </div>
+
+  <section class="heading">
+    <div>
+      <div class="eyebrow">SUBSCRIPTION QUOTA TIMELINE</div>
+      <h1>所有订阅的 CD，<span style="color:var(--cyan)">一眼看清。</span></h1>
+      <p id="subtitle">正在读取 Codex 与 Antigravity 额度…</p>
+    </div>
+    <div class="badges">
+      <span class="mode-badge" id="sourceLabel">连接中</span>
+      <span class="mode-badge badge-ghost" id="windowBadge">Codex 窗口状态 —</span>
+      <span class="mode-badge badge-ghost" id="resetBadge" hidden>重置卡 —</span>
+    </div>
+  </section>
+
+  <section class="overview" aria-labelledby="overviewTitle">
+    <div class="overview-head">
+      <div>
+        <h2 id="overviewTitle">全局额度卡片</h2>
+        <p class="overview-sub">Codex 与 Antigravity 两组额度同屏显示，心跳、到期与停摆状态一眼看清。</p>
+      </div>
+      <span class="mode-badge badge-ghost" id="overviewBadge">加载中…</span>
+    </div>
+    <div class="overview-grid" id="overviewGrid">
+      <article class="ov-card"><div class="ov-empty">正在读取额度…</div></article>
+    </div>
+  </section>
+
+  <section class="sources" aria-labelledby="sourcesTitle">
+    <div class="sources-head">
+      <div>
+        <h2 id="sourcesTitle">各平台时钟与刷新日程</h2>
+        <p class="sources-sub">点击展开某个订阅，查看它的 24 小时表盘、下次刷新倒计时、额度明细与未来刷新节点；折叠时只显示关键摘要。</p>
+      </div>
+      <div class="toggle" id="countToggle" role="group" aria-label="未来刷新节点数量">
+        <button type="button" data-count="4" class="active" aria-pressed="true">4 段</button>
+        <button type="button" data-count="8" aria-pressed="false">8 段</button>
+      </div>
+    </div>
+    <div class="source-list" id="sourceList">
+      <article class="ov-card"><div class="ov-empty">正在读取额度…</div></article>
+    </div>
+  </section>
+
+  <details class="settings settings-fold" id="settingsFold">
+    <summary class="settings-summary">
+      <div class="settings-summary-main">
+        <h2 id="settingsTitle">数据源与设置</h2>
+        <p class="settings-sub">分组设置时间基准、提醒和到期心跳。Antigravity 两组共用读取间隔。</p>
+      </div>
+      <span class="settings-summary-meta" id="settingsSummary">点击展开</span>
+      <span class="source-caret" aria-hidden="true"></span>
+    </summary>
+    <div class="settings-body" id="settingsBody">
+      <div class="settings-grid">
+        <section class="settings-card" id="settings-card-codex" aria-labelledby="settingsTitle-codex">
+          <div class="settings-card-head">
+            <div>
+              <h3 id="settingsTitle-codex">Codex</h3>
+              <p class="settings-card-sub">codex app-server · 只读 5H / 7D 额度</p>
+            </div>
+            <span class="mode-badge badge-ghost" id="mode-tag-codex">自动读取</span>
+          </div>
+          <div class="field">
+            <label for="mode">数据源</label>
+            <select id="mode" data-sub-mode="codex">
+              <option value="auto">自动读取 Codex</option>
+              <option value="manual">手动指定时间</option>
+            </select>
+          </div>
+          <div class="manual-fields" data-sub-manual="codex" hidden>
+            <div class="field">
+              <label for="basis">你已知的时间是</label>
+              <select id="basis" data-sub-basis="codex"><option value="reset">下次 5H 刷新时间</option><option value="start">上次成功 Ping 的时间</option></select>
+            </div>
+            <div class="field">
+              <label for="anchor">本地日期与时间</label>
+              <input type="datetime-local" id="anchor" step="60" data-sub-anchor="codex">
+            </div>
+            <div class="field-actions">
+              <button class="primary" id="apply" type="button" data-sub-apply="codex">更新时间</button>
+              <button class="secondary" id="now" type="button" data-sub-now="codex">假设现在 Ping</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="poll">自动读取间隔（秒）</label>
+            <input type="number" id="poll" min="5" max="600" step="5" value="30" data-sub-poll="codex">
+          </div>
+          <div class="form-row form-switches">
+            <div class="field switch-field">
+              <label>刷新提醒</label>
+              <label class="switch"><input type="checkbox" id="notify" data-sub-notify="codex"><span class="track"></span>浏览器通知</label>
+            </div>
+            <div class="field switch-field">
+              <label>到期心跳</label>
+              <label class="switch"><input type="checkbox" id="heartbeat" data-sub-hb="codex"><span class="track"></span>自动 Ping</label>
+            </div>
+          </div>
+          <p class="hint-inline" id="pollHint">仅执行额度读取，不发送任何模型请求，不消耗额度。</p>
+          <p class="hint-inline" id="hbHint">到期心跳：未开启。开启后仅在「窗口已到期且重读确认仍未启动」时发一次最小请求。</p>
+          <div class="settings-card-foot"><button class="copy" type="button" data-copy-schedule="codex">复制 Codex 未来刷新时间表</button></div>
+        </section>
+
+        <section class="settings-card" id="settings-card-gemini" aria-labelledby="settingsTitle-gemini">
+          <div class="settings-card-head">
+            <div>
+              <h3 id="settingsTitle-gemini">Gemini Models</h3>
+              <p class="settings-card-sub">Antigravity · 只读 agy CLI（Gemini Models）</p>
+            </div>
+            <span class="mode-badge badge-ghost" id="mode-tag-gemini">自动读取</span>
+          </div>
+          <div class="field">
+            <label for="ag-gemini-mode">数据源</label>
+            <select id="ag-gemini-mode" data-sub-mode="gemini">
+              <option value="auto">自动读取 Antigravity</option>
+              <option value="manual">手动指定时间</option>
+            </select>
+          </div>
+          <div class="manual-fields" data-sub-manual="gemini" hidden>
+            <div class="field">
+              <label for="ag-gemini-basis">你已知的时间是</label>
+              <select id="ag-gemini-basis" data-sub-basis="gemini"><option value="reset">下次 5H 刷新时间</option><option value="start">上次成功 Ping 的时间</option></select>
+            </div>
+            <div class="field">
+              <label for="ag-gemini-anchor">本地日期与时间</label>
+              <input type="datetime-local" id="ag-gemini-anchor" step="60" data-sub-anchor="gemini">
+            </div>
+            <div class="field-actions">
+              <button class="primary" id="ag-gemini-apply" type="button" data-sub-apply="gemini">更新时间</button>
+              <button class="secondary" id="ag-gemini-now" type="button" data-sub-now="gemini">假设现在 Ping</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="ag-gemini-poll">自动读取间隔（秒）</label>
+            <input type="number" id="ag-gemini-poll" min="15" max="600" step="5" value="60" data-sub-poll="gemini">
+          </div>
+          <div class="form-row form-switches">
+            <div class="field switch-field">
+              <label>刷新提醒</label>
+              <label class="switch"><input type="checkbox" id="ag-gemini-notify" data-sub-notify="gemini"><span class="track"></span>浏览器通知</label>
+            </div>
+            <div class="field switch-field">
+              <label>到期心跳</label>
+              <label class="switch"><input type="checkbox" id="ag-hb-gemini" data-ag-hb="gemini"><span class="track"></span>自动 Ping</label>
+            </div>
+          </div>
+          <p class="hint-inline" id="ag-gemini-pollHint">两个 Antigravity 分组共用读取间隔。轮询只查询额度，不发送模型请求。</p>
+          <p class="hint-inline" id="hbHint-gemini">到期心跳：未开启。开启后仅在「窗口已到期且重读确认仍未启动」时发一次最小请求。</p>
+          <div class="settings-card-foot"><button class="copy" type="button" data-copy-schedule="gemini">复制 Gemini 未来刷新时间表</button></div>
+        </section>
+
+        <section class="settings-card" id="settings-card-claude-gpt" aria-labelledby="settingsTitle-claude-gpt">
+          <div class="settings-card-head">
+            <div>
+              <h3 id="settingsTitle-claude-gpt">Claude and GPT models</h3>
+              <p class="settings-card-sub">Antigravity · 只读 agy CLI（Claude and GPT models）</p>
+            </div>
+            <span class="mode-badge badge-ghost" id="mode-tag-claude-gpt">自动读取</span>
+          </div>
+          <div class="field">
+            <label for="ag-claude-gpt-mode">数据源</label>
+            <select id="ag-claude-gpt-mode" data-sub-mode="claude-gpt">
+              <option value="auto">自动读取 Antigravity</option>
+              <option value="manual">手动指定时间</option>
+            </select>
+          </div>
+          <div class="manual-fields" data-sub-manual="claude-gpt" hidden>
+            <div class="field">
+              <label for="ag-claude-gpt-basis">你已知的时间是</label>
+              <select id="ag-claude-gpt-basis" data-sub-basis="claude-gpt"><option value="reset">下次 5H 刷新时间</option><option value="start">上次成功 Ping 的时间</option></select>
+            </div>
+            <div class="field">
+              <label for="ag-claude-gpt-anchor">本地日期与时间</label>
+              <input type="datetime-local" id="ag-claude-gpt-anchor" step="60" data-sub-anchor="claude-gpt">
+            </div>
+            <div class="field-actions">
+              <button class="primary" id="ag-claude-gpt-apply" type="button" data-sub-apply="claude-gpt">更新时间</button>
+              <button class="secondary" id="ag-claude-gpt-now" type="button" data-sub-now="claude-gpt">假设现在 Ping</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="ag-claude-gpt-poll">自动读取间隔（秒）</label>
+            <input type="number" id="ag-claude-gpt-poll" min="15" max="600" step="5" value="60" data-sub-poll="claude-gpt">
+          </div>
+          <div class="form-row form-switches">
+            <div class="field switch-field">
+              <label>刷新提醒</label>
+              <label class="switch"><input type="checkbox" id="ag-claude-gpt-notify" data-sub-notify="claude-gpt"><span class="track"></span>浏览器通知</label>
+            </div>
+            <div class="field switch-field">
+              <label>到期心跳</label>
+              <label class="switch"><input type="checkbox" id="ag-hb-claude-gpt" data-ag-hb="claude-gpt"><span class="track"></span>自动 Ping</label>
+            </div>
+          </div>
+          <p class="hint-inline" id="ag-claude-gpt-pollHint">两个 Antigravity 分组共用读取间隔。轮询只查询额度，不发送模型请求。</p>
+          <p class="hint-inline" id="hbHint-claude-gpt">到期心跳：未开启。开启后仅在「窗口已到期且重读确认仍未启动」时发一次最小请求。</p>
+          <div class="settings-card-foot"><button class="copy" type="button" data-copy-schedule="claude-gpt">复制 Claude/GPT 未来刷新时间表</button></div>
+        </section>
+      </div>
+      <div class="settings-foot">
+        <span id="helper">首次启动会自动读取真实额度；读取失败时可切换手动模式。各订阅可独立设置数据源、提醒与心跳。Antigravity 两组共用读取间隔。</span>
+      </div>
+    </div>
+  </details>
+
+  <p class="notes"><strong>数据与预测：</strong>Codex 额度来自本机 codex app-server 只读接口；Antigravity 两组额度来自 agy usage --json 只读查询。后续节点是在「每次窗口结束后立即发起有效请求」假设下按 5 小时等差推算的<strong>预测值</strong>，不代表服务端已确认的未来重置时间。到期心跳仅在对应开关开启、窗口到期且重读确认仍未启动时发一次最小模型请求；除此之外本工具不发送模型请求、不兑换重置额度。</p>
+
+  <footer class="footer"><span>本地运行 · 仅监听 127.0.0.1</span><span id="timezone">浏览器本地时区</span></footer>
+</main>
+<script src="app.js?v=8"></script>
+</body>
+</html>

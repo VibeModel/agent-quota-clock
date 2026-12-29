@@ -1,0 +1,9 @@
+{
+  "enabled": false,
+  "appId": "",
+  "commandAllowlist": {"c2c": [], "group": []},
+  "pushAllowlist": {"c2c": [], "group": []},
+  "targetType": "c2c",
+  "targetId": "",
+  "learnTarget": false
+}
