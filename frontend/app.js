@@ -982,6 +982,13 @@
     try { new Notification(title, { body, tag: key }); } catch (e) { /* 忽略通知失败 */ }
   }
 
+  function isConfirmedWindow(usage, now) {
+    const five = usage.fiveHour || {};
+    return usage.status === 'live' && five.state === 'active' &&
+      five.confidence !== 'low' && five.confidence !== 'none' &&
+      Number.isFinite(five.resetsAtMs) && five.resetsAtMs > now;
+  }
+
   function checkNotifications(now, sched) {
     if (notifyEnabledFor('codex')) {
       const base = sched.baseMs;
@@ -996,12 +1003,14 @@
         }
       }
       if (state.mode === 'auto' && state.usage) {
-        const confirmed = state.usage.fiveHour ? state.usage.fiveHour.resetsAtMs : null;
-        if (Number.isFinite(confirmed)) {
-          if (state.lastConfirmedReset !== null && confirmed !== state.lastConfirmedReset && state.usage.status === 'live') {
+        const five = state.usage.fiveHour || {};
+        const confirmed = Number.isFinite(five.resetsAtMs) ? five.resetsAtMs : null;
+        if (isConfirmedWindow(state.usage, now)) {
+          const prev = state.lastConfirmedReset;
+          if (Number.isFinite(prev) && prev > 0 && confirmed !== prev && Math.abs(confirmed - prev) > 5 * 60 * 1000) {
             pushNotification('chg:' + confirmed, 'Codex 已确认新的 5H 窗口', '新的实际重置时间：' + rel(confirmed) + ' ' + hm(confirmed) + '。', 'codex');
           }
-          if (state.usage.status === 'live') state.lastConfirmedReset = confirmed;
+          state.lastConfirmedReset = confirmed;
         }
       }
     }
@@ -1026,9 +1035,9 @@
       }
       const five = usage.fiveHour || {};
       const confirmed = Number.isFinite(five.resetsAtMs) ? five.resetsAtMs : null;
-      if (usage.status === 'live' && five.state === 'active' && five.confidence !== 'low' && confirmed !== null) {
+      if (isConfirmedWindow(usage, now)) {
         const previous = slot.lastConfirmedReset;
-        if (Number.isFinite(previous) && previous > 0 && confirmed !== previous) {
+        if (Number.isFinite(previous) && previous > 0 && confirmed !== previous && Math.abs(confirmed - previous) > 5 * 60 * 1000) {
           pushNotification('chg:ag:' + gid + ':' + confirmed, label + ' 已确认新的 5H 窗口', '新的实际重置时间：' + rel(confirmed) + ' ' + hm(confirmed) + '。', gid);
         }
         slot.lastConfirmedReset = confirmed;

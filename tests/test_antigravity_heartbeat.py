@@ -204,12 +204,9 @@ def test_unstarted_without_reset_time_pings_and_anchors(tmp_path):
     scheduler = HeartbeatScheduler(view, runner=runner, store=HeartbeatStore(tmp_path / "hb.json"), clock=clock)
     scheduler.configure({"enabled": True})
 
-    assert scheduler.tick() == "confirm"  # 首轮臂定 5H 网格，等待 20 秒
-    for _ in range(2):
-        clock.advance(21)
-        assert scheduler.tick() == "confirm"
-    clock.advance(21)
-    assert scheduler.tick() == "verify"
+    assert scheduler.tick() == "confirm"  # armed 后立即第 1 次确认
+    clock.advance(5)
+    assert scheduler.tick() == "verify"   # 第 2 次确认通过，同 tick 立即 ping
     assert runner.calls == 1
     assert scheduler.status()["phase"] == "verify"
 
@@ -237,9 +234,7 @@ def test_unstarted_without_reset_cancels_when_window_starts_elsewhere(tmp_path):
     runner = FakeRunner()
     scheduler = HeartbeatScheduler(view, runner=runner, store=HeartbeatStore(tmp_path / "hb.json"), clock=clock)
     scheduler.configure({"enabled": True})
-    assert scheduler.tick() == "confirm"
-    clock.advance(21)
-    assert scheduler.tick() == "waiting"
+    assert scheduler.tick() == "waiting"  # armed 后立即确认，发现窗口已在运行并取消
     assert runner.calls == 0
 
 

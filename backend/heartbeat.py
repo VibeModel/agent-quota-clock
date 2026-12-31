@@ -34,8 +34,8 @@ from .usage_service import STATE_ACTIVE, STATE_UNSTARTED, STATUS_LIVE
 
 WINDOW_SECONDS = 5 * 3600
 WINDOW_MS = WINDOW_SECONDS * 1000
-DEFAULT_GRACE_SECONDS = 60
-CONFIRM_GAP_SECONDS = 20
+DEFAULT_GRACE_SECONDS = 3
+CONFIRM_GAP_SECONDS = 3
 VERIFY_OFFSETS = (60, 180, 360)
 MAX_PING_ATTEMPTS = 3
 DEFAULT_MAX_PER_DAY = 12
@@ -135,6 +135,7 @@ class HeartbeatStore:
             "dryRun": False,
             "handled": [],
             "lastFireAt": None,
+            "verifiedResetMs": None,
             "lastResult": None,
             "dayKey": None,
             "dayCount": 0,
@@ -210,11 +211,12 @@ class HeartbeatStore:
         with self._lock:
             return [int(v) for v in self._data.get("handled") or [] if isinstance(v, (int, float))]
 
-    def mark_handled(self, boundary_ms: int) -> None:
+    def mark_handled(self, boundary_ms: int, verified_reset_ms: int | None = None) -> None:
         with self._lock:
             handled = [int(v) for v in self._data.get("handled") or [] if isinstance(v, (int, float))]
             handled.append(int(boundary_ms))
             self._data["handled"] = handled[-20:]
+            self._data["verifiedResetMs"] = verified_reset_ms
         self._save()
 
     def daily_count(self, now: float) -> int:
@@ -355,7 +357,7 @@ class HeartbeatScheduler:
         runner: HeartbeatRunner | None = None,
         store: HeartbeatStore | None = None,
         clock: Callable[[], float] = time.time,
-        tick_seconds: float = 5.0,
+        tick_seconds: float = 1.0,
         audit_path: Path | None = None,
         name: str = "heartbeat",
     ):
@@ -377,7 +379,11 @@ class HeartbeatScheduler:
         self._ping_sent_at: float | None = None
         self._armed_at: float | None = None
         self._armed_resets_ms: int | None = None
-        self._last_fire_at: float | None = None
+        saved = self._store.snapshot()
+        verified = saved.get("verifiedResetMs")
+        self._expected_resets_ms = int(verified) if isinstance(verified, (int, float)) else None
+        last_fire = saved.get("lastFireAt")
+        self._last_fire_at = last_fire if isinstance(last_fire, (int, float)) else None
         self._last_result: dict[str, Any] | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -500,15 +506,12 @@ class HeartbeatScheduler:
                 return self._phase
 
             five = snapshot.get("fiveHour") or {}
-            weekly = snapshot.get("weekly") or {}
-            weekly_left = weekly.get("remainingPercent")
-            if isinstance(weekly_left, (int, float)) and weekly_left <= WEEKLY_FLOOR_PERCENT:
-                self._phase = PHASE_IDLE
-                self._detail = f"7D 剩余 {weekly_left:.0f}% 低于保护线，暂停心跳"
+            if self._weekly_blocked(snapshot):
                 return self._phase
 
             raw_resets_ms = five.get("resetsAtMs")
             state = five.get("state")
+            confidence = five.get("confidence")
             now_ms = int(now * 1000)
             synthetic_resets = False
             if not isinstance(raw_resets_ms, (int, float)):
@@ -524,42 +527,73 @@ class HeartbeatScheduler:
             else:
                 resets_ms = int(raw_resets_ms)
 
-            if state == STATE_ACTIVE and resets_ms > now_ms:
-                # 窗口正在转：不打扰，等它到期。
+            grace = float(data.get("graceSeconds", DEFAULT_GRACE_SECONDS))
+            used_percent = five.get("usedPercent")
+            # 「疑似未启动」：unstarted 且未使用；或 active 低置信（满额但还没有
+            # 滑动漂移/同锚点固定证据，属于到期瞬间或窗口切换时的临时读数）。
+            # 这类读数不能按 now+5h 等待，否则会错过真正的到期点。
+            low_conf_active = state == STATE_ACTIVE and confidence == "low"
+            sliding = (
+                state == STATE_UNSTARTED and (used_percent is None or used_percent <= 0)
+            ) or low_conf_active
+
+            if state == STATE_ACTIVE and not low_conf_active and resets_ms > now_ms:
+                # 窗口正在转：记住真正的到期时刻，不打扰；到点后由 tick 主动确认，
+                # 不必等后台轮询先发现到期。
+                self._expected_resets_ms = resets_ms
                 self._phase = PHASE_WAITING
                 self._detail = "窗口进行中，无需心跳"
                 self._reset_attempt_state(keep_boundary=False)
-                self._next_at = resets_ms / 1000.0 + float(data.get("graceSeconds", DEFAULT_GRACE_SECONDS))
+                self._next_at = resets_ms / 1000.0 + grace
                 return self._phase
 
-            # 空闲时服务端给的是「滑动值」：resetsAt 恒等于 now + 5h，永远落在未来，
-            # 因此永远不满足「已过重置点 + 缓冲」。这类窗口必须绕开 resetsAt 判定，
-            # 直接走「两次重读确认 → 仍未启动才 ping」。
-            used_percent = five.get("usedPercent")
-            sliding = state == STATE_UNSTARTED and (used_percent is None or used_percent <= 0)
+            expected_ms = self._expected_resets_ms
+            if expected_ms is not None and not (now_ms - WINDOW_MS <= expected_ms <= now_ms + WINDOW_MS):
+                # 太旧或异常的到期记忆丢弃，回退到滑动/网格兜底。
+                expected_ms = None
+                self._expected_resets_ms = None
 
-            if not sliding:
-                grace = float(data.get("graceSeconds", DEFAULT_GRACE_SECONDS))
-                if now_ms < resets_ms + grace * 1000:
-                    self._phase = PHASE_WAITING
-                    self._detail = "等待窗口重置" if now_ms < resets_ms else "刚到重置点，等待缓冲结束"
-                    self._next_at = resets_ms / 1000.0 + grace
-                    return self._phase
+            if expected_ms is not None and now_ms < expected_ms:
+                # 服务端在旧窗口到期前就提前给出下一轮滑动值：继续等原定到期点。
+                self._phase = PHASE_WAITING
+                self._detail = "窗口进行中，等待本次到期"
+                self._next_at = expected_ms / 1000.0 + grace
+                return self._phase
 
-                if resets_ms in self._store.handled_boundaries():
-                    self._phase = PHASE_WAITING
-                    self._detail = "该重置点已心跳过，等待下一窗口"
-                    return self._phase
+            # 到期边界与去重键：
+            # - 已记录到期点：用 expected 作边界（旧窗口的 resetsAt），期间读数漂移不影响；
+            # - 滑动未启动且无到期记忆：resetsAt 每轮都在变，改用 5 小时网格点；
+            # - 其余：用服务端 resetsAt。
+            if expected_ms is not None:
+                boundary_candidate = expected_ms
+                reason = "sliding" if (sliding or state == STATE_UNSTARTED) else str(state or "unknown")
+            elif sliding:
+                boundary_candidate = (now_ms // WINDOW_MS) * WINDOW_MS
+                reason = "sliding"
+            else:
+                boundary_candidate = resets_ms
+                reason = str(state or "unknown")
 
-            # 一个「到期事件」只开一次：
-            # - 正常到期：用服务端 resetsAt 作为去重键；
-            # - 滑动未启动：resetsAt 每轮都在变，改用 5 小时网格点做键。
+            scheduled_ms: int | None = expected_ms if expected_ms is not None else (None if sliding else resets_ms)
+            if scheduled_ms is not None and now_ms < scheduled_ms + int(grace * 1000):
+                self._phase = PHASE_WAITING
+                self._detail = "等待窗口重置" if now_ms < scheduled_ms else "刚到重置点，等待缓冲结束"
+                self._next_at = scheduled_ms / 1000.0 + grace
+                return self._phase
+
+            if boundary_candidate in self._store.handled_boundaries():
+                self._reset_attempt_state(keep_boundary=False)
+                self._phase = PHASE_WAITING
+                self._detail = "该重置点已心跳过，等待下一窗口"
+                return self._phase
+
+            # 一个「到期事件」只开一次。
             if self._boundary_ms is None:
-                self._boundary_ms = (now_ms // WINDOW_MS) * WINDOW_MS if sliding else resets_ms
+                self._boundary_ms = boundary_candidate
                 self._confirm_reads = 0
-                # 兜底：滑动窗口的强制重读别紧跟轮询，留出可观测的漂移；
-                # 同时记下 armed 时的重置时间，供取消前判断它是否仍在滑动。
-                self._next_at = now + CONFIRM_GAP_SECONDS if sliding else 0.0
+                # armed 后立即做第 1 次强制重读，两次确认间隔 CONFIRM_GAP_SECONDS；
+                # 记下 armed 时的读数，供取消前兜底判断它是否仍在滑动。
+                self._next_at = 0.0
                 real_sliding = sliding and not synthetic_resets
                 self._armed_at = now if real_sliding else None
                 self._armed_resets_ms = int(raw_resets_ms) if real_sliding else None
@@ -567,7 +601,7 @@ class HeartbeatScheduler:
                     "armed",
                     now,
                     {
-                        "reason": "sliding" if sliding else str(state or "unknown"),
+                        "reason": reason,
                         "boundaryAt": self._boundary_ms,
                         "resetsAtMs": resets_ms,
                     },
@@ -596,44 +630,32 @@ class HeartbeatScheduler:
                     self._next_at = now + RETRY_DELAYS[0]
                     self._audit("confirm_failed", now, {"read": self._confirm_reads + 1})
                     return self._phase
-                if self._window_running(fresh, now_ms):
-                    five_fresh = fresh.get("fiveHour") or {}
-                    reset_fresh = five_fresh.get("resetsAtMs")
-                    # 兜底：sliding 下 resetsAt 恒为 now+5h，单次判 active 可能只是
-                    # 短间隔误判。若它仍按滑动速率前移，就继续确认而不是取消。
-                    if isinstance(reset_fresh, (int, float)) and self._still_sliding(reset_fresh, now):
-                        self._audit(
-                            "confirm",
-                            now,
-                            {
-                                "read": self._confirm_reads + 1,
-                                "windowState": five_fresh.get("state"),
-                                "resetsAtMs": reset_fresh,
-                                "usedPercent": five_fresh.get("usedPercent"),
-                                "note": "sliding_resets_still_moving",
-                            },
-                        )
-                    else:
-                        self._audit(
-                            "cancelled",
-                            now,
-                            {
-                                "reason": "window_running",
-                                "read": self._confirm_reads + 1,
-                                "boundaryAt": self._boundary_ms,
-                                "resetsAtMs": reset_fresh,
-                                "usedPercent": five_fresh.get("usedPercent"),
-                                "aheadSeconds": (
-                                    round((reset_fresh - now_ms) / 1000)
-                                    if isinstance(reset_fresh, (int, float))
-                                    else None
-                                ),
-                            },
-                        )
-                        self._phase = PHASE_WAITING
-                        self._detail = "重读发现窗口已在运行，取消心跳"
-                        self._reset_attempt_state(keep_boundary=False)
-                        return self._phase
+                if self._weekly_blocked(fresh):
+                    return self._phase
+                five_fresh = fresh.get("fiveHour") or {}
+                reset_fresh = five_fresh.get("resetsAtMs")
+                used = five_fresh.get("usedPercent")
+                future = isinstance(reset_fresh, (int, float)) and reset_fresh > now_ms
+                has_usage = isinstance(used, (int, float)) and used > 0
+                # 仅兼容缺少置信度的旧读数，已有用量或可信的运行状态优先。
+                legacy_slide = (
+                    five_fresh.get("state") == STATE_ACTIVE
+                    and five_fresh.get("confidence") is None and used == 0 and future
+                    and self._still_sliding(reset_fresh, now)
+                )
+                if not legacy_slide and (self._window_running(fresh, now_ms) or (future and has_usage)):
+                    self._audit("cancelled", now, {
+                        "reason": "window_running", "read": self._confirm_reads + 1,
+                        "boundaryAt": self._boundary_ms, "resetsAtMs": reset_fresh,
+                        "usedPercent": used, "aheadSeconds": round((reset_fresh - now_ms) / 1000),
+                    })
+                    self._phase = PHASE_WAITING
+                    self._detail = "重读发现窗口已在运行，取消心跳"
+                    self._expected_resets_ms = int(reset_fresh)
+                    self._reset_attempt_state(keep_boundary=False)
+                    return self._phase
+                if self._confirm_reads == 0 and future and used == 0:
+                    self._armed_at, self._armed_resets_ms = now, int(reset_fresh)
                 self._confirm_reads += 1
                 self._next_at = now + CONFIRM_GAP_SECONDS
                 self._phase = PHASE_CONFIRM
@@ -645,10 +667,13 @@ class HeartbeatScheduler:
                         "read": self._confirm_reads,
                         "windowState": (fresh.get("fiveHour") or {}).get("state"),
                         "resetsAtMs": (fresh.get("fiveHour") or {}).get("resetsAtMs"),
-                        "usedPercent": (fresh.get("fiveHour") or {}).get("usedPercent"),
+                        "usedPercent": used,
+                        **({"note": "sliding_resets_still_moving"} if legacy_slide else {}),
                     },
                 )
-                return self._phase
+                if self._confirm_reads < 2:
+                    return self._phase
+                # 第 2 次确认通过：本 tick 立即 ping，不再多等一个 tick。
 
             # 阶段二：发心跳
             self._phase = PHASE_PING
@@ -691,8 +716,11 @@ class HeartbeatScheduler:
             self._phase = PHASE_VERIFY
             return self._phase
         fresh = self._force_refresh()
-        if fresh is not None and self._window_running(fresh, int(now * 1000), min_ahead_ms=4 * 3600 * 1000):
-            self._store.mark_handled(self._boundary_ms or 0)
+        if fresh is not None and self._window_running(
+            fresh, int(now * 1000), min_ahead_ms=4 * 3600 * 1000
+        ):
+            self._expected_resets_ms = int(fresh["fiveHour"]["resetsAtMs"])
+            self._store.mark_handled(self._boundary_ms or 0, self._expected_resets_ms)
             self._audit("anchored", now, {"resetsAtMs": (fresh.get("fiveHour") or {}).get("resetsAtMs")})
             self._phase = PHASE_WAITING
             self._detail = "窗口已锚定，等待下一次到期"
@@ -716,19 +744,35 @@ class HeartbeatScheduler:
         return self._phase
 
     # --- 内部工具 ---------------------------------------------------
+    def _weekly_blocked(self, snapshot: dict[str, Any]) -> bool:
+        remaining = (snapshot.get("weekly") or {}).get("remainingPercent")
+        if isinstance(remaining, (int, float)) and remaining <= WEEKLY_FLOOR_PERCENT:
+            self._reset_attempt_state(keep_boundary=False)
+            self._phase = PHASE_IDLE
+            self._detail = f"7D 剩余 {remaining:.0f}% 已触及保护线，暂停心跳"
+            return True
+        return False
+
     def _still_sliding(self, resets_ms: int, now: float) -> bool:
-        """滑动窗口的重置时间应随时间等量前移；明显偏离说明窗口真的锚定了。"""
         if self._armed_at is None or self._armed_resets_ms is None:
             return False
-        expected = self._armed_resets_ms + int((now - self._armed_at) * 1000)
-        return abs(resets_ms - expected) <= 60_000
+        elapsed = (now - self._armed_at) * 1000
+        drift = resets_ms - self._armed_resets_ms
+        # 首读可能与缓存同秒，第二次必须能看见实际漂移。
+        if self._confirm_reads == 0 and elapsed < 1000:
+            return abs(drift) <= 1000
+        return drift > 0 and abs(drift - elapsed) <= max(1000, elapsed * 0.25)
 
-    def _window_running(self, snapshot: dict[str, Any], now_ms: int, min_ahead_ms: int = 3600 * 1000) -> bool:
+    def _window_running(
+        self, snapshot: dict[str, Any], now_ms: int, min_ahead_ms: int = 0,
+    ) -> bool:
         five = snapshot.get("fiveHour") or {}
         resets = five.get("resetsAtMs")
-        if not isinstance(resets, (int, float)):
-            return False
-        return five.get("state") == STATE_ACTIVE and resets > now_ms + min_ahead_ms
+        return (
+            isinstance(resets, (int, float)) and resets > now_ms + min_ahead_ms
+            and five.get("state") == STATE_ACTIVE
+            and five.get("confidence") not in ("low", "none")
+        )
 
     def _force_refresh(self) -> dict[str, Any] | None:
         try:

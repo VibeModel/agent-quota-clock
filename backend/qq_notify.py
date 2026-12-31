@@ -31,6 +31,8 @@ HTTP_RETRIES = 2
 RETRY_BASE_SECONDS = 60.0
 RETRY_MAX_SECONDS = 600.0
 MAX_NOTIFIED_KEYS = 300
+# 同一窗口的锚点毫秒级修正（如 ping 后服务端再微调 1 秒）不算新一次刷新。
+REFRESH_DRIFT_TOLERANCE_MS = 5 * 60 * 1000
 MAX_REPLY_CHARS = 480
 DEFAULT_SCHEDULE_COUNT = 4
 AG_GROUP_SHORT = {"gemini": "Gemini", "claude-gpt": "Claude/GPT"}
@@ -612,6 +614,7 @@ class QQNotifier:
         if (
             snapshot.get("status") == STATUS_LIVE
             and five.get("state") == STATE_ACTIVE
+            and five.get("confidence") != "low"
             and isinstance(resets_ms, (int, float))
             and int(resets_ms) > now_ms
         ):
@@ -624,7 +627,10 @@ class QQNotifier:
             previous = state.get("lastFiveResetsMs")
             if previous != active_anchor:
                 state["lastFiveResetsMs"] = active_anchor
-                if events_cfg.get("windowRefreshed", True):
+                drift = abs(active_anchor - previous) if isinstance(previous, (int, float)) else None
+                if events_cfg.get("windowRefreshed", True) and (
+                    drift is None or drift > REFRESH_DRIFT_TOLERANCE_MS
+                ):
                     weekly_left = (snapshot.get("weekly") or {}).get("remainingPercent")
                     events.append(
                         {
@@ -713,7 +719,10 @@ class QQNotifier:
                 previous = scope.get("lastFiveResetsMs")
                 if previous != active_anchor:
                     scope["lastFiveResetsMs"] = active_anchor
-                    if events_cfg.get("windowRefreshed", True):
+                    drift = abs(active_anchor - previous) if isinstance(previous, (int, float)) else None
+                    if events_cfg.get("windowRefreshed", True) and (
+                        drift is None or drift > REFRESH_DRIFT_TOLERANCE_MS
+                    ):
                         weekly_left = (snapshot.get("weekly") or {}).get("remainingPercent")
                         events.append(
                             {

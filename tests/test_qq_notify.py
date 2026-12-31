@@ -540,3 +540,20 @@ def test_health_reports_qq_and_old_bridge_endpoint_removed(tmp_path):
         # 路由已移除；静态挂载在 "/" 上，POST 会落到 405 而非 404。
         assert client.post("/api/qq/command", json={}).status_code in (404, 405)
     assert notifier.started == 1 and notifier.stopped == 1
+
+
+def test_low_confidence_and_tiny_drift_do_not_repeat_refresh(tmp_path):
+    notifier, service, _, client = make_notifier(tmp_path)
+    assert notifier.tick(NOW) == []  # 基线：旧窗口
+    new_anchor = int((NOW + 5 * 3600) * 1000)
+    service.snapshot_data["fiveHour"].update(
+        {"resetsAtMs": new_anchor, "usedPercent": 0, "confidence": "low"}
+    )
+    assert notifier.tick(NOW + 5) == []  # 到期瞬间低置信读数不推送
+    service.snapshot_data["fiveHour"]["confidence"] = "high"
+    assert notifier.tick(NOW + 10) == ["window_refreshed"]
+    assert len(client.calls) == 1
+    service.snapshot_data["fiveHour"]["resetsAtMs"] = new_anchor + 1000
+    assert notifier.tick(NOW + 15) == []  # 同一窗口 1 秒修正：只更新锚点，不重复推送
+    assert notifier._state["lastFiveResetsMs"] == new_anchor + 1000
+    assert len(client.calls) == 1

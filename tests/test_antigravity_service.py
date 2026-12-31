@@ -269,3 +269,31 @@ def test_schedule_and_group_view():
     assert view.snapshot()["group"] == "gemini"
     assert view.schedule(2)["count"] == 2
     assert view.refresh()["group"] == "gemini"
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_overlapping_group_reads_share_only_one_query(failure):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock
+
+    service, client = make_service(errors=[RuntimeError("offline")] if failure else [])
+    barrier = Barrier(2)
+    lock = Lock()
+
+    class SimultaneousReads:
+        def __enter__(self):
+            barrier.wait(timeout=5)
+            lock.acquire()
+
+        def __exit__(self, *args):
+            lock.release()
+
+    service._read_lock = SimultaneousReads()
+    groups = ["gemini", "claude-gpt"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for round_no in (1, 2):
+            results = list(pool.map(service.refresh, groups))
+            assert client.calls == round_no
+            assert [r["group"] for r in results] == groups
+            expected = "unavailable" if failure and round_no == 1 else "live"
+            assert all(r["status"] == expected for r in results)

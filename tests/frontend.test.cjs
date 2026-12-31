@@ -81,7 +81,7 @@ function page(storage = new Map()) {
       if (url.startsWith('/api/config')) return ok(JSON.parse(req.body));
       if (url.startsWith('/api/usage')) return ok({
         status: 'live', pollIntervalSeconds: url.includes('antigravity') ? state.agPoll : 30,
-        fiveHour: {state: 'active', resetsAtMs: state.reset, confidence: state.confidence},
+        fiveHour: {state: state.phase || 'active', resetsAtMs: state.reset, confidence: state.confidence},
         weekly: {}, enabled: true,
       });
       if (url.startsWith('/api/schedule')) {
@@ -203,7 +203,14 @@ test('AG alerts are per-group, deduplicated and reject low-confidence changes', 
   await tick();
   assert.equal(p.messages.length, 1);
   p.state.confidence = 'high';
+  p.state.phase = 'unstarted';
   await tick();
+  assert.equal(p.messages.length, 1);
+  p.state.phase = 'active';
+  await tick();
+  p.state.reset += 1000;
+  await tick();
+  assert.equal(p.messages.length, 2);
   assert.match(p.messages.at(-1), /^chg:ag:gemini:/);
   p.state.expired = true;
   await tick();

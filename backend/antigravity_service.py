@@ -195,6 +195,7 @@ class AntigravityService:
         self._enabled = bool(enabled)
         self._lock = threading.RLock()
         self._read_lock = threading.Lock()
+        self._read_generation = 0
         self._payload: dict[str, dict[str, Any]] | None = None
         self._group_order: list[str] = []
         self._observations: dict[str, dict[str, deque]] = {}
@@ -261,48 +262,59 @@ class AntigravityService:
         """执行一次 agy usage 查询；成功更新全部分组，失败保留旧值。"""
         if not self._enabled:
             return self.snapshot(group)
+        # 一次查询覆盖全部分组。等待锁期间已有查询完成时共享结果，
+        # 下一次独立确认仍要重新查询。
+        generation = self._read_generation
         with self._read_lock:
-            now_s = self._clock()
-            self._last_attempt_s = now_s
+            if generation != self._read_generation:
+                return self.snapshot(group)
             try:
-                payload = self._client.run_usage()
-                normalized = normalize_groups(payload, int(now_s * 1000))
-            except AntigravityError as exc:
-                self._last_error = exc.as_dict()
-                return self.snapshot(group)
-            except Exception:
-                self._last_error = {"code": "process", "message": "读取 Antigravity 额度时发生异常"}
-                return self.snapshot(group)
+                return self._refresh_all(group)
+            finally:
+                self._read_generation += 1
 
-            with self._lock:
-                for gid, data in normalized.items():
-                    obs = self._observations.setdefault(
-                        gid, {"fiveHour": deque(maxlen=8), "weekly": deque(maxlen=8)}
-                    )
-                    for key in ("fiveHour", "weekly"):
-                        window = data.get(key) or {}
-                        reset_ms = window.get("resetsAtMs")
-                        used = window.get("usedPercent")
-                        if reset_ms is not None and used is not None:
-                            history = obs[key]
-                            # 旧窗口已过期后的新观测属于新窗口/重新滑动，不能把跨窗口历史
-                            # 混进 _classify，否则会被误判成「多次观测固定」的 active。
-                            if history and reset_ms > int(now_s * 1000):
-                                previous_reset = history[-1].get("resetsAt")
-                                if isinstance(previous_reset, (int, float)) and previous_reset <= int(now_s * 1000):
-                                    history.clear()
-                            history.append(
-                                {
-                                    "observedAtMs": int(now_s * 1000),
-                                    "resetsAt": reset_ms,
-                                    "used": used,
-                                }
-                            )
-                self._payload = normalized
-                self._group_order = list(normalized.keys())
-                self._last_success_s = now_s
-                self._last_error = None
+    def _refresh_all(self, group: str | None) -> dict[str, Any]:
+        now_s = self._clock()
+        self._last_attempt_s = now_s
+        try:
+            payload = self._client.run_usage()
+            normalized = normalize_groups(payload, int(now_s * 1000))
+        except AntigravityError as exc:
+            self._last_error = exc.as_dict()
             return self.snapshot(group)
+        except Exception:
+            self._last_error = {"code": "process", "message": "读取 Antigravity 额度时发生异常"}
+            return self.snapshot(group)
+
+        with self._lock:
+            for gid, data in normalized.items():
+                obs = self._observations.setdefault(
+                    gid, {"fiveHour": deque(maxlen=8), "weekly": deque(maxlen=8)}
+                )
+                for key in ("fiveHour", "weekly"):
+                    window = data.get(key) or {}
+                    reset_ms = window.get("resetsAtMs")
+                    used = window.get("usedPercent")
+                    if reset_ms is not None and used is not None:
+                        history = obs[key]
+                        # 旧窗口已过期后的新观测属于新窗口/重新滑动，不能把跨窗口历史
+                        # 混进 _classify，否则会被误判成「多次观测固定」的 active。
+                        if history and reset_ms > int(now_s * 1000):
+                            previous_reset = history[-1].get("resetsAt")
+                            if isinstance(previous_reset, (int, float)) and previous_reset <= int(now_s * 1000):
+                                history.clear()
+                        history.append(
+                            {
+                                "observedAtMs": int(now_s * 1000),
+                                "resetsAt": reset_ms,
+                                "used": used,
+                            }
+                        )
+            self._payload = normalized
+            self._group_order = list(normalized.keys())
+            self._last_success_s = now_s
+            self._last_error = None
+        return self.snapshot(group)
 
     def _freshness(self, now_s: float) -> tuple[str, bool]:
         if self._last_success_s is None:

@@ -264,19 +264,24 @@ def _classify(observations: list[dict[str, Any]], now_ms: int, duration_mins: in
     duration_ms = (duration_mins or 0) * 60_000
     near_full = bool(duration_ms) and abs((resets_at - latest["observedAtMs"]) - duration_ms) <= SLIDE_TOLERANCE_MS
 
-    if near_full and used == 0 and len(observations) >= 2:
-        previous = observations[-2]
-        elapsed = latest["observedAtMs"] - previous["observedAtMs"]
-        drift = resets_at - (previous.get("resetsAt") or resets_at)
-        # 漂移须与观测间隔对得上才能判为滑动窗口。这里只按间隔比例判定，
-        # 不能再加「至少漂移 5 秒」的绝对下界：心跳的强制重读常紧跟轮询之后
-        # （间隔不足 5 秒），旧下界会把滑动窗口误判成 active，进而让心跳
-        # 以为窗口已在运行而反复取消。真正锚定的窗口 drift=0，
-        # drift > 0 加上比例下界已足以和滑动窗口区分。
-        if elapsed > 0 and drift > 0 and elapsed * 0.5 <= drift <= elapsed * 3 + 60_000:
-            return STATE_UNSTARTED, "high", "每次读取重置时间都向前推进，5H 窗口尚未真正启动"
-    if near_full and used == 0 and len(observations) == 1:
-        return STATE_ACTIVE, "low", "仅一次观测，无法区分新启动窗口与未锚定窗口"
+    if near_full and used == 0:
+        if len(observations) >= 2:
+            previous = observations[-2]
+            elapsed = latest["observedAtMs"] - previous["observedAtMs"]
+            drift = resets_at - (previous.get("resetsAt") or resets_at)
+            # 漂移须与观测间隔对得上才能判为滑动窗口。这里只按间隔比例判定，
+            # 不能再加「至少漂移 5 秒」的绝对下界：心跳的强制重读常紧跟轮询之后
+            # （间隔不足 5 秒），旧下界会把滑动窗口误判成 active，进而让心跳
+            # 以为窗口已在运行而反复取消。真正锚定的窗口 drift=0，
+            # drift > 0 加上比例下界已足以和滑动窗口区分。
+            if elapsed > 0 and drift > 0 and elapsed * 0.5 <= drift <= elapsed * 3 + 60_000:
+                return STATE_UNSTARTED, "high", "每次读取重置时间都向前推进，5H 窗口尚未真正启动"
+            # 同一锚点在多次观测中保持不变，才能确认是新窗口而不是满额未锚定的临时读数。
+            if elapsed > 0 and drift == 0:
+                return STATE_ACTIVE, "high", "多次观测中重置时间保持固定，窗口进行中"
+        # 跨窗口（上一条还是旧窗口）或单次满额读数：既不满足滑动漂移，也没有
+        # 同锚点固定证据，只能给低置信，避免心跳/通知把临时滑动值当成已刷新。
+        return STATE_ACTIVE, "low", "满额窗口尚未确认锚定（需要再次观测）"
     if len(observations) >= 2:
         return STATE_ACTIVE, "high", "多次观测中重置时间保持固定，窗口进行中"
     return STATE_ACTIVE, "medium", "重置时间在未来，窗口进行中"

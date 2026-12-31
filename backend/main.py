@@ -31,7 +31,7 @@ from .antigravity_config import (
 from .antigravity_heartbeat import DEFAULT_PROMPT, AntigravityRunner
 from .antigravity_service import GROUP_LABEL_BY_ID, AntigravityService
 from .codex_client import cli_info
-from .heartbeat import HeartbeatRunner, HeartbeatScheduler, HeartbeatStore
+from .heartbeat import DEFAULT_GRACE_SECONDS, HeartbeatRunner, HeartbeatScheduler, HeartbeatStore
 from .qq_notify import QQNotifier
 from .settings import Settings
 from .usage_service import MAX_POLL_SECONDS, MIN_POLL_SECONDS, UsageService
@@ -86,7 +86,7 @@ def _disabled_heartbeat_status(group: str) -> dict[str, Any]:
         "phaseText": "已关闭",
         "detail": "Antigravity 心跳未启用",
         "dryRun": False,
-        "graceSeconds": 60,
+        "graceSeconds": DEFAULT_GRACE_SECONDS,
         "maxPerDay": 0,
         "todayCount": 0,
         "boundaryAt": None,
@@ -134,7 +134,7 @@ def build_antigravity(
             store.update(
                 {
                     "enabled": bool(hb_cfg.get("enabled", False)),
-                    "graceSeconds": int(hb_cfg.get("graceSeconds", 60)),
+                    "graceSeconds": int(hb_cfg.get("graceSeconds", DEFAULT_GRACE_SECONDS)),
                     "maxPerDay": int(hb_cfg.get("maxPerDay", 6)),
                     "dryRun": bool(hb_cfg.get("dryRun", False)),
                 }

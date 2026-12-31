@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from backend.heartbeat import (
+    CONFIRM_GAP_SECONDS,
     FUSE_COOLDOWN_SECONDS,
     MAX_PING_ATTEMPTS,
     STALE_AFTER_SECONDS,
@@ -36,17 +37,20 @@ class Clock:
         self.now += seconds
 
 
-def snapshot(*, resets_ms, state="active", used=10, weekly=50, status="live"):
+def snapshot(*, resets_ms, state="active", used=10, weekly=50, status="live", confidence=None):
+    five = {
+        "usedPercent": used,
+        "remainingPercent": 100 - used,
+        "windowDurationMins": 300,
+        "resetsAtMs": resets_ms,
+        "state": state,
+    }
+    if confidence is not None:
+        five["confidence"] = confidence
     return {
         "status": status,
         "valid": status == "live",
-        "fiveHour": {
-            "usedPercent": used,
-            "remainingPercent": 100 - used,
-            "windowDurationMins": 300,
-            "resetsAtMs": resets_ms,
-            "state": state,
-        },
+        "fiveHour": five,
         "weekly": {
             "usedPercent": 100 - weekly,
             "remainingPercent": weekly,
@@ -117,13 +121,9 @@ def test_expired_needs_two_confirmations_before_ping(tmp_path):
     assert scheduler.tick() == PHASE_CONFIRM
     assert runner.calls == 0 and service.refresh_calls == 1
 
-    clock.advance(21)
-    assert scheduler.tick() == PHASE_CONFIRM
-    assert runner.calls == 0 and service.refresh_calls == 2
-
-    clock.advance(21)
+    clock.advance(CONFIRM_GAP_SECONDS + 1)
     assert scheduler.tick() == PHASE_VERIFY
-    assert runner.calls == 1
+    assert runner.calls == 1 and service.refresh_calls == 2
 
 
 def test_reconfirm_skips_ping_when_window_already_running(tmp_path):
@@ -197,23 +197,14 @@ def test_sliding_window_is_not_stuck_waiting(tmp_path):
     service = SlidingService(clock)
     scheduler, runner, store = build(service, clock, tmp_path)
 
-    assert scheduler.tick() == PHASE_CONFIRM      # 不再停在 waiting
-    assert runner.calls == 0
-    assert service.refresh_calls == 0             # 兜底：先等漂移，不紧跟轮询重读
-
-    clock.advance(21)
-    assert scheduler.tick() == PHASE_CONFIRM
+    assert scheduler.tick() == PHASE_CONFIRM      # 不再停在 waiting；armed 后立即第 1 次确认
     assert runner.calls == 0
     assert service.refresh_calls == 1
 
-    clock.advance(21)
-    assert scheduler.tick() == PHASE_CONFIRM      # 第二次确认，下一 tick 才发
-    assert runner.calls == 0
-    assert service.refresh_calls == 2
-
-    clock.advance(21)
-    assert scheduler.tick() == PHASE_VERIFY
+    clock.advance(CONFIRM_GAP_SECONDS + 1)
+    assert scheduler.tick() == PHASE_VERIFY       # 第 2 次确认通过，本 tick 立即 ping
     assert runner.calls == 1                      # 两次确认后才发
+    assert service.refresh_calls == 2
 
     # 心跳生效：窗口锚定，verify 通过，边界按 5 小时网格记录（不是会变的 resetsAt）
     service.anchored = True
@@ -230,9 +221,7 @@ def test_sliding_window_pings_only_once_per_grid(tmp_path):
     service = SlidingService(clock)
     scheduler, runner, store = build(service, clock, tmp_path)
 
-    scheduler.tick(); clock.advance(21)
-    scheduler.tick(); clock.advance(21)
-    scheduler.tick(); clock.advance(21)
+    scheduler.tick(); clock.advance(CONFIRM_GAP_SECONDS + 1)
     assert scheduler.tick() == PHASE_VERIFY
     assert runner.calls == 1
 
@@ -395,7 +384,7 @@ def test_rate_limited_backs_off_30_minutes(tmp_path):
     runner = FakeRunner({"ok": False, "error": "rate_limited", "exitCode": 1, "elapsed": 3.0})
     scheduler, runner, _ = build(service, clock, tmp_path, runner=runner)
 
-    scheduler.tick(); clock.advance(21); scheduler.tick(); clock.advance(21)
+    scheduler.tick(); clock.advance(CONFIRM_GAP_SECONDS + 1)
     assert scheduler.tick() == PHASE_BACKOFF
     assert "429" in scheduler.status()["detail"]
     assert scheduler.status()["nextActionAt"] is not None
@@ -647,3 +636,142 @@ def test_runner_redacts_stderr_tail(monkeypatch):
     assert result["error"] == "exit_nonzero"
     assert "demo-redaction-example" not in repr(result)
     assert "stderrTail" not in result
+
+
+class DueSlidingService:
+    """复现真实到期：旧窗口 resetsAt 到点后服务端只给满额滑动值。"""
+
+    def __init__(self, clock, resets_ms):
+        self.clock = clock
+        self.resets_ms = resets_ms
+        self.slide_obs = []
+
+    def _base(self):
+        now_ms = int(self.clock.now * 1000)
+        if now_ms < self.resets_ms:
+            return snapshot(resets_ms=self.resets_ms, state="active", used=12)
+        if len(self.slide_obs) >= 2:
+            return snapshot(resets_ms=self.slide_obs[-1], state="unstarted", used=0)
+        return snapshot(resets_ms=now_ms + FIVE_H, state="active", used=0, confidence="low")
+
+    def snapshot(self):
+        return self._base()
+
+    def refresh(self):
+        self.slide_obs.append(int(self.clock.now * 1000) + FIVE_H)
+        return self._base()
+
+
+class TimedRunner(FakeRunner):
+    def __init__(self, clock):
+        super().__init__()
+        self.clock = clock
+        self.times = []
+
+    def run(self):
+        self.times.append(self.clock.now)
+        return super().run()
+
+
+def test_expiry_pings_within_30_seconds_of_reset(tmp_path):
+    """到期后不再等后台轮询/60s grace：记录到期点，两次强读确认后同 tick 立即 ping。"""
+    clock = Clock()
+    resets_ms = int((NOW + 10) * 1000)
+    service = DueSlidingService(clock, resets_ms)
+    runner = TimedRunner(clock)
+    audit = tmp_path / "hb.jsonl"
+    scheduler, _, store = build(service, clock, tmp_path, runner=runner, audit_path=audit)
+
+    assert scheduler.tick() == PHASE_WAITING  # 窗口进行中
+    clock.advance(10)                         # 到达旧窗口 resetsAt
+    assert scheduler.tick() == PHASE_WAITING  # 短暂缓冲（grace=3s）
+    clock.advance(3)
+    assert scheduler.tick() == PHASE_CONFIRM  # 第 1 次强读：到期瞬间低置信不取消
+    clock.advance(4)
+    assert scheduler.tick() == PHASE_VERIFY   # 第 2 次强读确认滑动后立即 ping
+    assert runner.calls == 1
+    assert 0 <= runner.times[0] - resets_ms / 1000 <= 30
+    audit_kinds = [row["kind"] for row in read_audit(audit)]
+    assert audit_kinds == ["armed", "confirm", "confirm", "ping"]
+    assert "cancelled" not in audit_kinds
+
+
+@pytest.mark.parametrize("used, confidence, ahead", [
+    (1, "high", FIVE_H), (1, "low", FIVE_H), (0, "high", FIVE_H),
+    (1, "high", 600_000), (0, None, FIVE_H - 3000),
+])
+def test_second_read_cancels_running_window(tmp_path, used, confidence, ahead):
+    clock = Clock()
+    service = FakeService(snapshot(resets_ms=int(NOW * 1000) + FIVE_H, state="unstarted", used=0))
+    scheduler, runner, _ = build(service, clock, tmp_path)
+    assert scheduler.tick() == PHASE_CONFIRM
+    clock.advance(CONFIRM_GAP_SECONDS)
+    service.on_refresh = snapshot(resets_ms=int(clock() * 1000) + ahead, used=used, confidence=confidence)
+    assert scheduler.tick() == PHASE_WAITING
+    assert service.refresh_calls == 2 and runner.calls == 0
+
+
+@pytest.mark.parametrize("read", [1, 2])
+def test_weekly_floor_on_forced_read_discards_confirmation(tmp_path, read):
+    clock = Clock()
+    expired = int(NOW * 1000) - 60_000
+    service = FakeService(snapshot(resets_ms=expired, state="expired"))
+    scheduler, runner, _ = build(service, clock, tmp_path)
+    if read == 2:
+        assert scheduler.tick() == PHASE_CONFIRM
+        clock.advance(CONFIRM_GAP_SECONDS)
+    service.on_refresh = snapshot(resets_ms=expired, state="expired", weekly=5)
+    assert scheduler.tick() == PHASE_IDLE
+    service.current = snapshot(resets_ms=expired, state="expired")
+    assert scheduler.tick() == PHASE_CONFIRM
+    assert runner.calls == 0
+
+
+def test_restart_respects_handled_grid_and_allows_next_grid(tmp_path):
+    clock = Clock()
+    service = SlidingService(clock)
+    HeartbeatStore(tmp_path / "hb.json").mark_handled(int(NOW * 1000) // FIVE_H * FIVE_H)
+    scheduler, runner, _ = build(service, clock, tmp_path)
+    assert scheduler.tick() == PHASE_WAITING
+    assert service.refresh_calls == runner.calls == 0
+    clock.advance(WINDOW_SECONDS)
+    assert scheduler.tick() == PHASE_CONFIRM
+    clock.advance(CONFIRM_GAP_SECONDS)
+    assert scheduler.tick() == PHASE_VERIFY
+
+
+def test_restart_during_verify_preserves_min_interval(tmp_path):
+    clock = Clock()
+    service = SlidingService(clock)
+    scheduler, _, _ = build(service, clock, tmp_path)
+    scheduler.tick()
+    clock.advance(CONFIRM_GAP_SECONDS)
+    assert scheduler.tick() == PHASE_VERIFY
+    clock.advance(100)
+    restarted, runner, _ = build(service, clock, tmp_path)
+    assert restarted.tick() == PHASE_WAITING
+    assert runner.calls == 0
+
+
+def test_verify_requires_confidence_and_restores_anchor_after_restart(tmp_path):
+    clock = Clock()
+    expired = int(NOW * 1000) - 60_000
+    service = FakeService(snapshot(resets_ms=expired, state="expired"))
+    scheduler, _, store = build(service, clock, tmp_path)
+    scheduler.tick()
+    clock.advance(CONFIRM_GAP_SECONDS)
+    assert scheduler.tick() == PHASE_VERIFY
+    anchor = int(clock() * 1000) + FIVE_H
+    service.current = snapshot(resets_ms=anchor, used=0, confidence="low")
+    clock.advance(60)
+    assert scheduler.tick() == PHASE_VERIFY
+    assert not store.handled_boundaries()
+    service.current = snapshot(resets_ms=anchor, used=0, confidence="high")
+    clock.advance(120)
+    assert scheduler.tick() == PHASE_WAITING
+    assert store.handled_boundaries() == [expired]
+    clock.advance(1500)
+    sliding = SlidingService(clock)
+    restarted, runner, _ = build(sliding, clock, tmp_path)
+    assert restarted.tick() == PHASE_WAITING
+    assert sliding.refresh_calls == runner.calls == 0

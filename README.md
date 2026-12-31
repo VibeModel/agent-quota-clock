@@ -21,6 +21,12 @@ Windows 本地应用，展示 Codex 及 Antigravity 的 Gemini、Claude/GPT 用�
 
 ## 可选功能
 
+### 到期心跳与刷新通知
+
+心跳默认关闭。开启后，调度器每秒检查一次，已知窗口到期后默认缓冲 3 秒，再强制读取两次，间隔 3 秒。已有配置中的 graceSeconds 会保留。每次重读都会检查窗口状态和 7D 额度，发现窗口正在运行或周额度剩余不超过 5% 时取消发送。两个 Antigravity 分组并发读取时共享一次查询，下一轮确认重新读取。
+
+校验新窗口后保存到期时间和已处理边界，重启后恢复发送间隔。浏览器与 QQ 仅根据可信的运行中窗口判断刷新，重置时间在 5 分钟内的微调不会重复通知。
+
 ### Antigravity
 
 用已登录的 agy.exe，复制 `examples/antigravity.example.json` 到 `data/antigravity.json`，将顶层 enabled 改为 true，重启服务。可选 command 指定可信 agy.exe 绝对路径。两组默认只监控。建议在配对后逐组开启心跳。若手动编辑 heartbeat.enabled，true 仅初始化新状态，false 在重启时关闭，省略则保留经确认的页面选择。自定义 model 或 prompt 后先核对本机文件。不要写入机密信息。

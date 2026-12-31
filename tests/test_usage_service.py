@@ -369,3 +369,19 @@ def test_no_reset_credits_returns_empty_summary():
     assert credits["availableCount"] == 0
     assert credits["credits"] == []
     assert credits["earliestExpiresAtMs"] is None
+
+
+def test_window_switch_reading_is_low_confidence_until_confirmed():
+    """到期后第一口读数若与旧窗口历史跨窗，只能给低置信，避免 QQ/心跳误判。"""
+    now = 1_800_000_000_000
+    five_h = 300 * 60_000
+    old = {"observedAtMs": now - 120_000, "resetsAt": now - 60_000, "used": 100}
+    first = {"observedAtMs": now, "resetsAt": now + five_h, "used": 0}
+    state, confidence, _ = _classify([old, first], now, 300, False)
+    assert (state, confidence) == (STATE_ACTIVE, "low")
+
+    second = {"observedAtMs": now + 5_000, "resetsAt": now + five_h + 5_000, "used": 0}
+    assert _classify([old, first, second], now + 5_000, 300, False)[:2] == (STATE_UNSTARTED, "high")
+
+    fixed = {"observedAtMs": now + 5_000, "resetsAt": now + five_h, "used": 0}
+    assert _classify([old, first, fixed], now + 5_000, 300, False)[:2] == (STATE_ACTIVE, "high")

@@ -17,7 +17,7 @@ DEFAULT_HEARTBEAT: dict[str, Any] = {
     "enabled": None,  # No initial consent. Do not override a later explicit UI choice.
     "model": "gemini-4-neon-low",
     "prompt": "Reply with the single word: ok",
-    "graceSeconds": 60,
+    "graceSeconds": 3,
     "maxPerDay": 6,
     "dryRun": False,
 }
